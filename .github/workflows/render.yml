@@ -1,0 +1,162 @@
+name: Worker Job
+
+on:
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: 'Sujet optionnel'
+        required: false
+        default: ''
+        type: string
+      engine:
+        description: 'Moteur de rendu'
+        required: false
+        default: 'remotion'
+        type: string
+      brand_id:
+        description: 'ID projet'
+        required: false
+        default: ''
+        type: string
+      video_style:
+        description: 'Style visuel cible'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      KAIRO_CONFIG_B64: ${{ secrets.KAIRO_CONFIG_B64 }}
+      PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+      KAIRO_CONFIG_JSON: /tmp/kairo_config.json
+      KAIRO_USE_OBSIDIAN: '0'
+      KAIRO_REPO_DIR: /tmp/work/kairo_remotion_studio
+      KAIRO_VAULT_DIR: /tmp/work/brain
+    steps:
+      - name: Fetch private workspace
+        run: git clone --depth 1 -q "https://x-access-token:${PRIVATE_REPO_TOKEN}@github.com/jiojio17/autosocial.git" /tmp/work
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/work/kairo_remotion_studio/node_modules
+            ~/.cache/remotion
+            ~/.config/remotion
+            ~/.cache/pip
+          key: ${{ runner.os }}-remotion-${{ hashFiles('/tmp/work/kairo_remotion_studio/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-remotion-
+
+      - name: Prepare bundle, VisionQA & 4-layer audio
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! ldconfig -p | grep -q libnss3; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 >/dev/null
+          fi
+          pip install -q requests numpy pillow edge-tts
+          if [ ! -d /tmp/work/kairo_remotion_studio/node_modules ]; then
+            cd /tmp/work/kairo_remotion_studio && npm ci --prefer-offline --no-audit >/dev/null
+          fi
+          echo "$KAIRO_CONFIG_B64" | base64 -d > /tmp/kairo_config.json
+          chmod 600 /tmp/kairo_config.json
+          mkdir -p /tmp/out
+          cd /tmp/work
+          ENG="${{ inputs.engine }}"
+          if [ -z "$ENG" ]; then ENG="remotion"; fi
+          python3 kairo_pipeline/kairo_studio_pipeline.py --engine "$ENG" --prepare-only --project-dir /tmp/work/kairo_remotion_studio --out /tmp/out/KAIRO_MASTER_46S.mp4 --topic "${{ inputs.topic }}" --brand "${{ inputs.brand_id }}" --video-style "${{ inputs.video_style }}"
+          mkdir -p /tmp/prep_bundle
+          cp -r /tmp/work/kairo_remotion_studio/out/bundle /tmp/prep_bundle/bundle
+          cp /tmp/out/kairo_4layer_mixed.wav /tmp/out/render_meta.json /tmp/prep_bundle/
+          cp /tmp/work/kairo_remotion_studio/package.json /tmp/work/kairo_remotion_studio/package-lock.json /tmp/work/kairo_remotion_studio/render_video.mjs /tmp/prep_bundle/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prepared-bundle
+          path: /tmp/prep_bundle/
+          retention-days: 1
+
+  render_chunk:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: true
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: prepared-bundle
+          path: /tmp/prep
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/prep/node_modules
+            ~/.cache/remotion
+            ~/.config/remotion
+          key: ${{ runner.os }}-remotion-${{ hashFiles('/tmp/prep/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-remotion-
+      - name: Render chunk ${{ matrix.chunk }}
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! ldconfig -p | grep -q libnss3; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 >/dev/null
+          fi
+          if [ ! -d /tmp/prep/node_modules ]; then
+            cd /tmp/prep && npm ci --prefer-offline --no-audit >/dev/null
+          fi
+          read S E <<< $(python3 -c "import json; total=int(json.load(open('/tmp/prep/render_meta.json'))['total_frames']); c=${{ matrix.chunk }}; step=(total+7)//8; s=c*step; e=min(total-1,(c+1)*step-1); print(s, e)")
+          if [ "$S" -le "$E" ]; then
+            cd /tmp/prep
+            timeout 150 node render_video.mjs --comp KairoStudioMain --bundle bundle --gl swangle --conc 4 --scale 1 --frame-range "${S}-${E}" --out "/tmp/chunk_${{ matrix.chunk }}.mp4" > /tmp/chunk.log 2>&1 || (echo "RETRY_CHUNK_${{ matrix.chunk }}" && timeout 150 node render_video.mjs --comp KairoStudioMain --bundle bundle --gl swangle --conc 4 --scale 1 --frame-range "${S}-${E}" --out "/tmp/chunk_${{ matrix.chunk }}.mp4" > /tmp/chunk.log 2>&1) || (tail -n 60 /tmp/chunk.log && exit 1)
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chunk-${{ matrix.chunk }}
+          path: /tmp/chunk_${{ matrix.chunk }}.mp4
+          if-no-files-found: ignore
+          retention-days: 1
+
+  concat:
+    needs: [prepare, render_chunk]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: prepared-bundle
+          path: /tmp/prep
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          path: /tmp/chunks
+          merge-multiple: true
+      - name: Concat chunks & mux 4-layer audio (bt709)
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+          fi
+          mkdir -p /tmp/out
+          ls -1 /tmp/chunks/chunk_*.mp4 | sort -V | sed "s|^|file '|;s|$|'|" > /tmp/list.txt
+          ffmpeg -y -f concat -safe 0 -i /tmp/list.txt -i /tmp/prep/kairo_4layer_mixed.wav -c:v copy -c:a aac -b:a 192k -movflags +faststart -shortest /tmp/out/KAIRO_MASTER_46S.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: worker-output
+          path: /tmp/out/KAIRO_MASTER_46S.mp4
+          retention-days: 1
